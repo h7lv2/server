@@ -1,0 +1,17 @@
+{
+  "client_id": "https://pds.halvacoffee.fyi/albedo/client.json",
+  "client_name": "albedo",
+  "redirect_uris": [
+    "http://127.0.0.1:33418/callback"
+  ],
+  "grant_types": [
+    "authorization_code",
+    "refresh_token"
+  ],
+  "response_types": [
+    "code"
+  ],
+  "token_endpoint_auth_method": "none",
+  "application_type": "native",
+  "scope": "mcp.samokat.showcase:view mcp.samokat.address:update mcp.samokat.cart:update mcp.samokat.cart:checkout"
+}

@@ -144,27 +144,6 @@ services:
       - 'traefik.http.middlewares.tranquil-app-slash.redirectregex.regex=^(?:https?://[^/]+)?/app/(\?.*)?$'
       - 'traefik.http.middlewares.tranquil-app-slash.redirectregex.replacement=https://${PDS_SUBDOMAIN}.${PRIMARY_DOMAIN}/app$${1}'
 
-  # Static Client ID Metadata Document for the albedo MCP OAuth client.
-  # Samokat's authorization server requires a public client_id that is an
-  # HTTPS URL serving this JSON metadata document.
-  albedo-client:
-    image: nginx:alpine
-    container_name: albedo-client
-    restart: unless-stopped
-    volumes:
-      - ./albedo-client:/usr/share/nginx/html/albedo:ro
-    networks: [backend]
-    labels:
-      - traefik.enable=true
-      - traefik.http.routers.albedo-client.rule=Host(`${PDS_SUBDOMAIN}.${PRIMARY_DOMAIN}`) && PathPrefix(`/albedo/`)
-      - traefik.http.routers.albedo-client.entrypoints=websecure
-      - traefik.http.routers.albedo-client.priority=2000
-      - traefik.http.routers.albedo-client.tls=true
-      - traefik.http.routers.albedo-client.tls.certresolver=cloudflare
-      - traefik.http.routers.albedo-client.tls.domains[0].main=${PDS_SUBDOMAIN}.${PRIMARY_DOMAIN}
-      - traefik.http.routers.albedo-client.tls.domains[0].sans=*.${PDS_SUBDOMAIN}.${PRIMARY_DOMAIN}
-      - traefik.http.services.albedo-client.loadbalancer.server.port=80
-
   dns-sync:
     build: ./dns-sync
     restart: unless-stopped

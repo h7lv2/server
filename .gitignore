@@ -10,3 +10,7 @@ update.sh
 # dns-sync: keep source tracked, ignore local build artifacts
 dns-sync/__pycache__/
 dns-sync/*.pyc
+
+# nginx TLS material (keys/certs are host-local, issued by acme.sh or converted)
+nginx/certs/*
+!nginx/certs/.gitkeep

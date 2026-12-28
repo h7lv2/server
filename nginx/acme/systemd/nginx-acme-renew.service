@@ -1,0 +1,14 @@
+[Unit]
+Description=Renew Let's Encrypt certificates with acme.sh and reload nginx
+Documentation=file:///home/charlotte/server/docs/nginx-migration-runbook.md
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=charlotte
+Group=charlotte
+Environment=HOME=/home/charlotte
+WorkingDirectory=/home/charlotte/server
+ExecStart=/home/charlotte/.acme.sh/acme.sh --cron --home /home/charlotte/.acme.sh
+TimeoutStartSec=15min

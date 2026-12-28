@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily acme.sh certificate renewal for nginx
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+AccuracySec=1m
+Persistent=true
+Unit=nginx-acme-renew.service
+
+[Install]
+WantedBy=timers.target

@@ -4,17 +4,46 @@
 # while Traefik still owns :443. Reads CF_DNS_API_TOKEN and EMAIL from the
 # repo .env without ever printing their values.
 #
-# Usage:  bash nginx/acme/issue-certs.sh
+# IMPORTANT: certificates are gitignored. Run this from the LIVE checkout
+# (/home/charlotte/server) or point --certs-dir / CERTS_DIR at the live
+# checkout's nginx/certs directory; issuing into a worktree leaves the live
+# nginx without certs at cutover. The script prints the cert directory used.
 #
-# Renewal: the acme.sh installer adds a crontab entry for the invoking user
-# (`acme.sh --cron`); --install-cert records the deploy + nginx reload command,
-# so renewed certs are copied into nginx/certs/ and nginx reloads automatically.
+# Renewal uses a systemd timer (this host has no cron). Install it first with:
+#   sudo bash nginx/acme/install-renewal-timer.sh
+# The script verifies the timer is enabled+active at the end.
+#
+# Usage:
+#   bash nginx/acme/issue-certs.sh [--certs-dir /home/charlotte/server/nginx/certs]
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 ENV_FILE="${ENV_FILE:-$ROOT/.env}"
+ACME_SH_VERSION="${ACME_SH_VERSION:-3.1.8}"
 ACME_SH="${ACME_SH:-$HOME/.acme.sh/acme.sh}"
-CERTS="$ROOT/nginx/certs"
+CERTS_DIR="${CERTS_DIR:-$ROOT/nginx/certs}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --certs-dir)
+            [[ $# -ge 2 ]] || { echo "ERROR: --certs-dir needs a path" >&2; exit 1; }
+            CERTS_DIR="$2"
+            shift 2
+            ;;
+        --help|-h)
+            sed -n '2,20p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown argument: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+CERTS="$CERTS_DIR"
+RELOAD_SCRIPT="$SCRIPT_DIR/reload-nginx.sh"
 
 if [[ ! -f "$ENV_FILE" ]]; then
     echo "ERROR: $ENV_FILE not found" >&2
@@ -51,17 +80,34 @@ if [[ -z "$EMAIL" ]]; then
     exit 1
 fi
 
-# acme.sh's dns_cf hook reads CF_Token (the Cloudflare DNS API token).
 export CF_Token="$CF_DNS_API_TOKEN"
 
 if [[ ! -x "$ACME_SH" ]]; then
-    echo "Installing acme.sh into $HOME/.acme.sh ..."
-    curl -fsSL https://get.acme.sh | sh -s email="$EMAIL"
+    if ! command -v git >/dev/null 2>&1; then
+        echo "ERROR: git is required to install pinned acme.sh $ACME_SH_VERSION" >&2
+        exit 1
+    fi
+    echo "Installing pinned acme.sh $ACME_SH_VERSION into $HOME/.acme.sh ..."
+    tmp_src="$(mktemp -d)"
+    trap 'rm -rf "$tmp_src"' EXIT
+    git clone --quiet --depth 1 --branch "$ACME_SH_VERSION" \
+        https://github.com/acmesh-official/acme.sh.git "$tmp_src/acme.sh"
+    (
+        cd "$tmp_src/acme.sh"
+        ./acme.sh --install --nocron --noprofile --home "$HOME/.acme.sh" -m "$EMAIL"
+    )
+    rm -rf "$tmp_src"
+    trap - EXIT
+fi
+if [[ ! -x "$ACME_SH" ]]; then
+    echo "ERROR: acme.sh install failed; $ACME_SH not executable" >&2
+    exit 1
 fi
 
 "$ACME_SH" --set-default-ca --server letsencrypt
 
 mkdir -p "$CERTS"
+echo "Certificate directory: $CERTS"
 
 issue_and_install() {
     local primary="$1"
@@ -86,7 +132,7 @@ issue_and_install() {
     "$ACME_SH" --install-cert -d "$primary" --ecc \
         --fullchain-file "$CERTS/$target/fullchain.pem" \
         --key-file "$CERTS/$target/privkey.pem" \
-        --reloadcmd "docker exec nginx nginx -s reload 2>/dev/null || true"
+        --reloadcmd "$RELOAD_SCRIPT"
     chmod 600 "$CERTS/$target/privkey.pem"
     chmod 644 "$CERTS/$target/fullchain.pem"
     echo "== Installed $CERTS/$target/{fullchain.pem,privkey.pem}"
@@ -100,5 +146,27 @@ issue_and_install netbird.halvacoffee.fyi netbird
 issue_and_install vault.halvacoffee.fyi vault
 issue_and_install proxy.girldick.pictures s-ui
 
+# Verify all 5 pairs were actually written to the requested directory.
+for d in pds remote netbird vault s-ui; do
+    if [[ ! -s "$CERTS/$d/fullchain.pem" || ! -s "$CERTS/$d/privkey.pem" ]]; then
+        echo "ERROR: missing certificate pair in $CERTS/$d" >&2
+        exit 1
+    fi
+done
+
+# Verify a renewal schedule actually exists (this host has no cron).
+if [[ "${SKIP_RENEWAL_CHECK:-0}" != "1" ]]; then
+    if command -v systemctl >/dev/null 2>&1 \
+        && systemctl is-enabled --quiet nginx-acme-renew.timer 2>/dev/null \
+        && systemctl is-active --quiet nginx-acme-renew.timer 2>/dev/null; then
+        echo "Renewal job present: nginx-acme-renew.timer (systemd)"
+    elif command -v crontab >/dev/null 2>&1 && crontab -l 2>/dev/null | grep -q 'acme\.sh'; then
+        echo "Renewal job present: crontab entry"
+    else
+        echo "ERROR: no certificate renewal schedule found." >&2
+        echo "Install the systemd timer first: sudo bash $SCRIPT_DIR/install-renewal-timer.sh" >&2
+        exit 1
+    fi
+fi
+
 echo "All certificates issued/installed under $CERTS."
-echo "Check auto-renewal cron entry with: crontab -l | grep acme.sh"

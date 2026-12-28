@@ -21,8 +21,28 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 ENV_FILE="${ENV_FILE:-$ROOT/.env}"
 ACME_SH_VERSION="${ACME_SH_VERSION:-3.1.8}"
-ACME_SH="${ACME_SH:-$HOME/.acme.sh/acme.sh}"
 CERTS_DIR="${CERTS_DIR:-$ROOT/nginx/certs}"
+LIVE_ROOT="${LIVE_ROOT:-/home/charlotte/server}"
+
+# Resolve the acme.sh owner's home from passwd, not $HOME (which is /root under
+# sudo and would install acme.sh somewhere the systemd timer never looks).
+CURRENT_USER="$(id -un)"
+DEFAULT_ACME_USER="$(stat -c %U "$ROOT" 2>/dev/null || echo "$CURRENT_USER")"
+ACME_USER="${ACME_USER:-$DEFAULT_ACME_USER}"
+ACME_USER_HOME="$(getent passwd "$ACME_USER" 2>/dev/null | cut -d: -f6 || true)"
+if [[ -z "$ACME_USER_HOME" ]]; then
+    if [[ "$ACME_USER" == "$CURRENT_USER" ]]; then
+        ACME_USER_HOME="$HOME"
+    else
+        ACME_USER_HOME="/home/$ACME_USER"
+    fi
+fi
+if [[ "${EUID}" -eq 0 && "$ACME_USER" != "root" && "$CURRENT_USER" != "$ACME_USER" ]]; then
+    echo "ERROR: run issue-certs.sh as $ACME_USER (not via sudo/root); acme.sh and certs must belong to the systemd timer user. Only install-renewal-timer.sh needs sudo." >&2
+    exit 1
+fi
+ACME_HOME_DIR="$ACME_USER_HOME/.acme.sh"
+ACME_SH="${ACME_SH:-$ACME_HOME_DIR/acme.sh}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -43,7 +63,26 @@ while [[ $# -gt 0 ]]; do
 done
 
 CERTS="$CERTS_DIR"
-RELOAD_SCRIPT="$SCRIPT_DIR/reload-nginx.sh"
+mkdir -p "$CERTS"
+CERTS_NORM="$(cd "$CERTS" && pwd -P)"
+LIVE_CERTS_NORM="$(realpath -m "$LIVE_ROOT/nginx/certs")"
+
+# Store a reload path that survives worktree deletion: when issuing into the
+# live checkout's cert dir use the live checkout's reload script.
+if [[ -z "${RELOAD_SCRIPT:-}" ]]; then
+    if [[ "$CERTS_NORM" == "$LIVE_CERTS_NORM" ]]; then
+        RELOAD_SCRIPT="$LIVE_ROOT/nginx/acme/reload-nginx.sh"
+    else
+        RELOAD_SCRIPT="$SCRIPT_DIR/reload-nginx.sh"
+        echo "WARNING: cert dir $CERTS_NORM is not the live checkout ($LIVE_CERTS_NORM);" >&2
+        echo "WARNING: stored acme reloadcmd will be $RELOAD_SCRIPT (valid only while this checkout exists)." >&2
+        echo "WARNING: for real issuance use the live checkout / live certs dir." >&2
+    fi
+fi
+if [[ ! -x "$RELOAD_SCRIPT" ]]; then
+    echo "ERROR: reload script not executable: $RELOAD_SCRIPT (sync the live checkout to the migration branch or set RELOAD_SCRIPT=...)" >&2
+    exit 1
+fi
 
 if [[ ! -f "$ENV_FILE" ]]; then
     echo "ERROR: $ENV_FILE not found" >&2
@@ -87,14 +126,14 @@ if [[ ! -x "$ACME_SH" ]]; then
         echo "ERROR: git is required to install pinned acme.sh $ACME_SH_VERSION" >&2
         exit 1
     fi
-    echo "Installing pinned acme.sh $ACME_SH_VERSION into $HOME/.acme.sh ..."
+    echo "Installing pinned acme.sh $ACME_SH_VERSION into $ACME_HOME_DIR ..."
     tmp_src="$(mktemp -d)"
     trap 'rm -rf "$tmp_src"' EXIT
     git clone --quiet --depth 1 --branch "$ACME_SH_VERSION" \
         https://github.com/acmesh-official/acme.sh.git "$tmp_src/acme.sh"
     (
         cd "$tmp_src/acme.sh"
-        ./acme.sh --install --nocron --noprofile --home "$HOME/.acme.sh" -m "$EMAIL"
+        ./acme.sh --install --nocron --noprofile --home "$ACME_HOME_DIR" -m "$EMAIL"
     )
     rm -rf "$tmp_src"
     trap - EXIT
@@ -106,7 +145,6 @@ fi
 
 "$ACME_SH" --set-default-ca --server letsencrypt
 
-mkdir -p "$CERTS"
 echo "Certificate directory: $CERTS"
 
 issue_and_install() {

@@ -84,7 +84,7 @@ def guard_canary_ports(mapping):
         return
     try:
         proc = subprocess.run(
-            ["docker", "ps", "--format", "{{.Names}}\t{{.Ports}}"],
+            ["docker", "ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Ports}}"],
             capture_output=True, text=True, timeout=10,
         )
     except Exception:
@@ -92,13 +92,16 @@ def guard_canary_ports(mapping):
     if proc.returncode != 0:
         return
     for line in proc.stdout.splitlines():
-        name, _, ports = line.partition("\t")
-        if "traefik" not in name.lower():
+        parts = line.split("\t")
+        name = parts[0] if len(parts) > 0 else ""
+        image = parts[1] if len(parts) > 1 else ""
+        ports = parts[2] if len(parts) > 2 else ""
+        if "traefik" not in name.lower() and "traefik" not in image.lower():
             continue
         for port in mapping.values():
             if f":{port}->" in ports:
                 raise ValueError(
-                    f"Traefik container {name!r} is publishing canary port {port}; "
+                    f"Traefik container {name!r} ({image}) is publishing canary port {port}; "
                     "--canary would validate Traefik, not nginx"
                 )
 
@@ -183,6 +186,23 @@ def alpn_of(output):
     return "unknown"
 
 
+def nginx_config_check(container):
+    try:
+        proc = subprocess.run(
+            ["docker", "exec", container, "nginx", "-T"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except Exception as exc:
+        return False, f"docker exec {container} nginx -T failed: {exc}"
+    out = proc.stdout + proc.stderr
+    cache_none = bool(re.search(r"^\s*ssl_session_cache\s+none\s*;", out, re.M))
+    tickets_off = bool(re.search(r"^\s*ssl_session_tickets\s+off\s*;", out, re.M))
+    return (
+        proc.returncode == 0 and cache_none and tickets_off,
+        f"rc={proc.returncode} ssl_session_cache_none={cache_none} ssl_session_tickets_off={tickets_off}",
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target-ip", default="127.0.0.1")
@@ -191,6 +211,11 @@ def main():
         "--canary-ports",
         default=",".join(f"{p}={DEFAULT_CANARY_MAP[p]}" for p in HTTP_PORTS),
         help="comma-separated PUBLISHED=HOSTPORT mappings (80=19080,443=19443,2096=19096,2097=19097)",
+    )
+    ap.add_argument(
+        "--nginx-container",
+        default=None,
+        help="docker container to inspect with nginx -T (default: nginx, or nginx-canary with --canary)",
     )
     args = ap.parse_args()
     ip = args.target_ip
@@ -207,6 +232,16 @@ def main():
 
     def c(url, host, port, **kw):
         return curl(url, host, port, ip, canary, **kw)
+
+    # Prove the running config actually disables session cache/tickets instead
+    # of relying on a vacuous resumption check.
+    nginx_container = args.nginx_container or ("nginx-canary" if canary else "nginx")
+    cfg_ok, cfg_detail = nginx_config_check(nginx_container)
+    RES.check(
+        f"nginx -T in {nginx_container} has ssl_session_cache none + ssl_session_tickets off",
+        cfg_ok,
+        cfg_detail,
+    )
 
     # --- :80 redirects for every host ---
     for host in [
@@ -294,7 +329,7 @@ def main():
         reused = "Reused" in pds_out
         RES.check(
             "pds cannot resume netbird h2 TLS session as h2",
-            pds_alpn in ("http/1.1", "none"),
+            pds_alpn in ("http/1.1", "none") and not reused,
             f"pds_alpn={pds_alpn} reused={reused} session_saved={sess_saved}",
         )
     finally:
@@ -388,8 +423,8 @@ def main():
     hsts_2097_ok, hsts_2097_vals = hsts_exact(headers)
     ct_vals_2097 = header_values(headers, "content-type")
     RES.check(
-        "s-ui :2097 /sub/test exact 404 (sub service text/plain signature)",
-        r["status"] == "404" and any("text/plain" in v.lower() for v in ct_vals_2097),
+        "s-ui :2097 /sub/test exact 404 (not nginx text/html 404)",
+        r["status"] == "404" and not any("text/html" in v.lower() for v in ct_vals_2097),
         f"status={r['status']} content-type={ct_vals_2097}",
     )
     RES.check("s-ui :2097 exact HSTS", hsts_2097_ok, f"values={hsts_2097_vals}")

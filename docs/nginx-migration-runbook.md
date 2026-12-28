@@ -41,7 +41,7 @@ is needed; no public dashboard existed.
    - PDS front ALPN reports HTTP/1.1 (`--http2` falls back to 1.1) — intended video fix;
    - vault -> port 80, s-ui 443 -> 2095, `:2096` 301 -> `https://host:2097/...` + HSTS, `:2097` -> 2096 + HSTS; unknown host 404;
    - per-server mixed `http2 on`/`http2 off` on one `:443` listener verified via SNI (`a.test` HTTP/2, `b.test` HTTP/1.1);
-   - **TLS resumption check (B3)**: openssl probe to netbird negotiates ALPN `h2` and saves a session; presenting that session to PDS yields `New` handshake, `No ALPN negotiated` / HTTP/1.1, never `h2`.
+   - **TLS resumption check (B3)**: openssl probe to netbird negotiates ALPN `h2`; `nginx -T` confirms `ssl_session_cache none` + `ssl_session_tickets off`; presenting any saved session to PDS yields a `New` (not reused) handshake, `No ALPN negotiated` / HTTP/1.1, never `h2`.
 3. Script checks: `issue-certs.sh` with fake acme.sh (pinned path, `--certs-dir` override, 5 pairs, renewal-timer check fails without timer); `install-renewal-timer.sh` with temp `UNIT_DIR` + fake systemctl; `reload-nginx.sh` all failure modes (missing container skip, stopped/bad-config/reload-fail exit 1, success exit 0); `convert-acme-json.py` synthetic acme.json; `verify_sites.py` compile + canary rollback-port collision exits 2.
 4. Not verifiable from worktree: real Cloudflare DNS-01 issuance, real netbird gRPC handshake/auth, and the real video-upload leg — explicitly covered in the live-window checklist below. Netbird combined container docs (docs.netbird.io/selfhosted/external-reverse-proxy) confirm port 80 accepts h2c gRPC + HTTP/WebSocket multiplexed, and our dummy test confirms `grpc_pass grpc://` speaks HTTP/2 to the upstream.
 
@@ -69,8 +69,11 @@ the LIVE checkout (or pass the live cert dir explicitly):
 ```
 cd /home/charlotte/server
 bash nginx/acme/issue-certs.sh
-# or from the worktree, explicitly targeting the live cert dir:
-# bash nginx/acme/issue-certs.sh --certs-dir /home/charlotte/server/nginx/certs
+# Alternative from the worktree (the worktree has no .env, so point ENV_FILE at the live one;
+# the live checkout must already contain nginx/acme/reload-nginx.sh so the stored --reloadcmd
+# points at the live path and survives worktree deletion):
+# ENV_FILE=/home/charlotte/server/.env bash nginx/acme/issue-certs.sh \
+#   --certs-dir /home/charlotte/server/nginx/certs
 ```
 The script:
 - reads `CF_DNS_API_TOKEN`/`EMAIL` from `.env` without printing them;
@@ -85,7 +88,12 @@ The script:
   `nginx/acme/reload-nginx.sh` (fails loudly if nginx exists and cannot reload; skips only
   when the nginx container does not exist yet);
 - verifies all 5 pairs are present and that the systemd timer is enabled+active (or a crontab
-  acme.sh entry exists), failing if no renewal schedule is found.
+  acme.sh entry exists), failing if no renewal schedule is found. **Note:** this renewal check
+  runs at the END (after certs are issued/installed), so install the timer first; if the timer
+  is missing, certs are issued but the script exits 1 until you install it.
+- refuses to run as root/sudo unless ACME_USER=root (acme.sh home is resolved from passwd, not
+  `$HOME`, so files stay owned by the systemd timer user); if issuing to a non-live cert dir it
+  warns that the stored reload path belongs to that checkout.
 
 Verify certs in the LIVE path before cutover:
 ```
@@ -135,12 +143,16 @@ Then still set up acme.sh + the systemd timer for renewals before expiry.
    `--canary` is **pre-cutover only**; it defaults to 19080/19443/19096/19097 and accepts
    `--canary-ports 80=...,443=...,2096=...,2097=...`. It refuses Traefik rollback ports
    (18080/18443/12096/12097) and refuses to run if a container named traefik publishes a
-   canary port. `verify_sites.py` checks cert chains with SNI (LE certs must be valid), all
+   canary port (matched by container name or image). `verify_sites.py` checks cert chains with SNI (LE certs must be valid), all
    redirects, exact HSTS directive, PDS `describeServer`, wildcard handle host,
-   `subscribeRepos` 101 + `Upgrade: websocket`, PDS HTTP/1.1-only ALPN, TLS-resumption ALPN
-   check, `/app/` redirect, remote alias, netbird dashboard over h2 + gRPC
-   `management.ManagementService/GetServerKey` returning `grpc-status: 0` over h2c upstream,
-   vaultwarden `/alive`, s-ui root `/` exact 404 `text/plain` signature (live s-ui has custom panel/sub paths in its DB) and `:2097/sub/test` exact 404 `text/plain` signature, unknown-host 404.
+   `subscribeRepos` 101 + `Upgrade: websocket`, PDS HTTP/1.1-only ALPN, `docker exec <nginx> nginx -T`
+   confirming `ssl_session_cache none` + `ssl_session_tickets off`, TLS-resumption probe asserting
+   the netbird session is not reused and PDS never negotiates h2, `/app/` redirect, remote alias,
+   netbird dashboard over h2 + gRPC `management.ManagementService/GetServerKey` returning
+   `grpc-status: 0` over h2c upstream, vaultwarden `/alive`, s-ui root `/` exact 404 `text/plain`
+   signature (live s-ui has custom panel/sub paths in its DB), `:2097/sub/test` exact 404 with NO
+   `text/html` Content-Type (live s-ui-sub 404 has no Content-Type; nginx default 404 is
+   `text/html`), unknown-host 404.
    Also record live Traefik baseline for a few probes to compare after cutover.
 4. Confirm ports free before cutover:
    `ss -ltnp | grep -E ':(80|443|2096|2097|18080|18443|12096|12097)\b'`
@@ -195,7 +207,7 @@ do it in the migration window.
    - **PDS ALPN/resumption**: `curl --http2 -sS -o /dev/null -w '%{http_version}\n' https://pds.halvacoffee.fyi/xrpc/com.atproto.server.describeServer` -> `1.1`. `openssl s_client -connect 127.0.0.1:443 -servername pds.halvacoffee.fyi -alpn h2 </dev/null` must not negotiate h2; verify_sites.py also probes netbird->session->pds resumption.
    - **netbird**: dashboard `https://netbird.halvacoffee.fyi/` -> 200; OAuth/API paths (`/api`, `/oauth2`) reach netbird-server; gRPC `/management.ManagementService/GetServerKey` returns HTTP/2 200 + `grpc-status: 0` (verify script); check dashboard shows peers online and run `netbird status` / connect a client (covers `/ws-proxy/`, `/relay`, gRPC end-to-end); `curl --http2 .../` reports HTTP/2. If clients fail, check `docker logs netbird-server` and nginx error log.
    - **vaultwarden**: `curl -sS -o /dev/null -w '%{http_code}\n' https://vault.halvacoffee.fyi/alive` -> 200; login page loads; browser sync/websocket notifications work (connect/reload client).
-   - **s-ui**: `https://proxy.girldick.pictures/` -> exact 404 `content-type: text/plain; charset=utf-8` from s-ui web (its panel/sub paths are customised in `db_sui`, so root is 404 — verify the real configured panel login URL returns 200 and an actual subscription URL works); `curl -sSI http://proxy.girldick.pictures:2096/x` -> 301 `https://proxy.girldick.pictures:2097/x`; `https://proxy.girldick.pictures:2097/sub/test` -> exact 404 `text/plain` from s-ui sub service (not nginx HTML 404/502); exact HSTS header `max-age=31536000; includeSubDomains; preload` on 443, 2096, 2097; cert valid on 2097.
+   - **s-ui**: `https://proxy.girldick.pictures/` -> exact 404 `content-type: text/plain; charset=utf-8` from s-ui web (its panel/sub paths are customised in `db_sui`, so root is 404 — verify the real configured panel login URL returns 200 and an actual subscription URL works); `curl -sSI http://proxy.girldick.pictures:2096/x` -> 301 `https://proxy.girldick.pictures:2097/x`; `https://proxy.girldick.pictures:2097/sub/test` -> exact 404 from s-ui sub service with no `text/html` Content-Type (nginx default 404 is `text/html`; 502 fails); exact HSTS header `max-age=31536000; includeSubDomains; preload` on 443, 2096, 2097; cert valid on 2097.
    - **Certs**: `openssl s_client -connect 127.0.0.1:443 -servername <host> </dev/null 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName -dates` for pds, remote, netbird, vault, proxy.girldick.pictures (and :2097).
 3. **Video leg re-verification (required after swap goes live)**:
    - Real upload: trigger a real video upload from a remote client/Bluesky flow whose video service pushes back to `pds.halvacoffee.fyi`; confirm upload succeeds (no `pds_upload_failure`, blob/record present in PDS; check `docker logs tranquil-pds` for upload lines/timing).

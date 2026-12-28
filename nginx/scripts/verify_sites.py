@@ -170,11 +170,18 @@ def openssl_probe(target_ip, port, servername, alpn="h2", sess_in=None, sess_out
         cmd += ["-sess_in", sess_in]
     if sess_out:
         cmd += ["-sess_out", sess_out]
-    try:
-        proc = subprocess.run(cmd, input="", capture_output=True, text=True, timeout=timeout)
-    except Exception as exc:
-        return f"ERROR {exc}"
-    return proc.stdout + proc.stderr
+    out = ""
+    # s_client output can contain non-UTF-8 bytes (raw session data); capture
+    # bytes and decode leniently instead of text=True, which raises mid-stream.
+    for attempt in range(3):
+        try:
+            proc = subprocess.run(cmd, input=b"", capture_output=True, timeout=timeout)
+            out = (proc.stdout + proc.stderr).decode("utf-8", errors="replace")
+            if "ALPN protocol:" in out or "No ALPN negotiated" in out:
+                return out
+        except Exception as exc:
+            out = f"ERROR {exc}"
+    return out
 
 
 def alpn_of(output):
@@ -363,6 +370,12 @@ def main():
         r["status"] == "200" and r["version"] == "2",
         f"status={r['status']} http_version={r['version']}",
     )
+    # A non-client-streaming gRPC call must carry a framed request message:
+    # 1-byte compressed flag + 4-byte big-endian length, then the message.
+    # An empty body is "no message" and correctly returns grpc-status 13.
+    fd, grpc_body = tempfile.mkstemp(prefix="grpc-frame-")
+    os.write(fd, b"\x00\x00\x00\x00\x00")
+    os.close(fd)
     rc, grpc_headers, grpc_err = curl_headers(
         f"https://{host}/management.ManagementService/GetServerKey",
         host,
@@ -373,9 +386,10 @@ def main():
             "--http2", "-X", "POST",
             "-H", "content-type: application/grpc",
             "-H", "te: trailers",
-            "--data-binary", "",
+            "--data-binary", f"@{grpc_body}",
         ],
     )
+    os.unlink(grpc_body)
     status_line = grpc_headers.splitlines()[0] if grpc_headers else ""
     grpc_status_vals = header_values(grpc_headers, "grpc-status")
     RES.check(

@@ -152,7 +152,7 @@ issue_and_install() {
     local target="$2"
     shift 2
 
-    local args=(--issue --dns dns_cf --keylength ec-256 -d "$primary")
+    local args=(--issue --dns dns_cf --keylength ec-384 -d "$primary")
     local d
     for d in "$@"; do
         args+=(-d "$d")
